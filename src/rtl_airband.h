@@ -264,6 +264,8 @@ struct channel_t {
     enum ch_states state;  // mixer channel state flag
     int output_count;
     output_t* outputs;
+    int scan_squelch_hold_samples;
+    int scan_squelch_hold_left;
     int highpass;  // highpass filter cutoff
     int lowpass;   // lowpass filter cutoff
 };

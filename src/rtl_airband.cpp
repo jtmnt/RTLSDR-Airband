@@ -626,6 +626,7 @@ void* demodulate(void* params) {
                         }
 
                         channel->axcindicate = SIGNAL;
+                        channel->scan_squelch_hold_left = channel->scan_squelch_hold_samples;
                         if (channel->has_iq_outputs) {
                             channel->iq_out[2 * (j - AGC_EXTRA)] = real;
                             channel->iq_out[2 * (j - AGC_EXTRA) + 1] = imag;
@@ -637,6 +638,10 @@ void* demodulate(void* params) {
                         if (channel->has_iq_outputs) {
                             channel->iq_out[2 * (j - AGC_EXTRA)] = 0;
                             channel->iq_out[2 * (j - AGC_EXTRA) + 1] = 0;
+                        }
+                        if (dev->mode == R_SCAN && channel->scan_squelch_hold_left > 0) {
+                            channel->axcindicate = SIGNAL;
+                            channel->scan_squelch_hold_left--;
                         }
                     }
                 }

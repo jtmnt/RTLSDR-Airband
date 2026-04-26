@@ -324,6 +324,8 @@ static int parse_channels(libconfig::Setting& chans, device_t* dev, int i) {
         channel->mode = MM_MONO;
         channel->freq_count = 1;
         channel->freq_idx = 0;
+        channel->scan_squelch_hold_samples = 0;
+        channel->scan_squelch_hold_left = 0;
         channel->highpass = chans[j].exists("highpass") ? (int)chans[j]["highpass"] : 100;
         channel->lowpass = chans[j].exists("lowpass") ? (int)chans[j]["lowpass"] : 2500;
 #ifdef NFM
@@ -353,6 +355,21 @@ static int parse_channels(libconfig::Setting& chans, device_t* dev, int i) {
                 }
         }
         channel->afc = chans[j].exists("afc") ? (unsigned char)(unsigned int)chans[j]["afc"] : 0;
+        if (chans[j].exists("scan_squelch_hold_ms")) {
+            if (dev->mode != R_SCAN) {
+                cerr << "Warning: devices.[" << i << "] channels.[" << j << "]: scan_squelch_hold_ms is only used in scan mode and will be ignored\n";
+            } else if (libconfig::Setting::TypeInt != chans[j]["scan_squelch_hold_ms"].getType()) {
+                cerr << "Configuration error: devices.[" << i << "] channels.[" << j << "]: scan_squelch_hold_ms must be a non-negative integer\n";
+                error();
+            } else {
+                int hold_ms = (int)chans[j]["scan_squelch_hold_ms"];
+                if (hold_ms < 0) {
+                    cerr << "Configuration error: devices.[" << i << "] channels.[" << j << "]: scan_squelch_hold_ms must be a non-negative integer\n";
+                    error();
+                }
+                channel->scan_squelch_hold_samples = (hold_ms * WAVE_RATE) / 1000;
+            }
+        }
         if (dev->mode == R_MULTICHANNEL) {
             channel->freqlist = mk_freqlist(1);
             channel->freqlist[0].frequency = parse_anynum2int(chans[j]["freq"]);
