@@ -68,6 +68,8 @@
 using namespace std;
 using namespace libconfig;
 
+static const int EXIT_TEMPFAIL = 75;
+
 device_t* devices;
 mixer_t* mixers;
 int device_count, mixer_count;
@@ -75,6 +77,7 @@ static int devices_running = 0;
 int tui = 0;  // do not display textual user interface
 int shout_metadata_delay = 3;
 volatile int do_exit = 0;
+static volatile int receiver_failure_exit = 0;
 bool use_localtime = false;
 bool multiple_demod_threads = false;
 bool multiple_output_threads = false;
@@ -109,13 +112,34 @@ void* controller_thread(void* params) {
         return 0;
     while (!do_exit) {
         SLEEP(200);
-        if (dev->channels[0].axcindicate == NO_SIGNAL) {
+        freq_t* fparms = dev->channels[0].freqlist + dev->channels[0].freq_idx;
+        if (dev->channels[0].axcindicate == NO_SIGNAL && (!fparms->squelch.is_open() || fparms->scan_activity_rejected)) {
             if (consecutive_squelch_off < 10) {
                 consecutive_squelch_off++;
             } else {
+                fparms->scan_open_sample_count = 0;
+                fparms->scan_activity_confirmed = false;
+                fparms->scan_activity_rejected = false;
+#ifdef NFM
+                fparms->scan_nfm_signal_confirm.reset();
+                dev->channels[0].pr = 0.0f;
+                dev->channels[0].pj = 0.0f;
+                dev->channels[0].prev_waveout = 0.5f;
+#endif /* NFM */
                 i++;
                 i %= dev->channels[0].freq_count;
                 dev->channels[0].freq_idx = i;
+                dev->channels[0].freqlist[i].scan_open_sample_count = 0;
+                dev->channels[0].freqlist[i].scan_activity_confirmed = false;
+                dev->channels[0].freqlist[i].scan_activity_rejected = false;
+#ifdef NFM
+                dev->channels[0].freqlist[i].scan_nfm_signal_confirm.reset();
+#endif /* NFM */
+                // Reset noise floor estimate on the new channel — receiver context
+                // changes per freq, and a stale noise floor (e.g. after a strong nearby
+                // TX) can cause the squelch to misjudge the new noise environment.
+                dev->channels[0].freqlist[i].squelch.reset_noise_floor();
+                dev->channels[0].freqlist[i].min_tx_open_samples = 0;
                 new_centerfreq = dev->channels[0].freqlist[i].frequency + 20 * (double)(dev->input->sample_rate / fft_size);
                 if (input_set_centerfreq(dev->input, new_centerfreq) < 0) {
                     break;
@@ -123,8 +147,18 @@ void* controller_thread(void* params) {
             }
         } else {
             if (consecutive_squelch_off == 10) {
-                if (log_scan_activity)
-                    log(LOG_INFO, "Activity on %7.3f MHz (%s)\n", dev->channels[0].freqlist[i].frequency / 1000000.0, dev->channels[0].freqlist[i].label);
+                if (log_scan_activity) {
+                    Squelch& sq = dev->channels[0].freqlist[i].squelch;
+                    if (dev->channels[0].freqlist[i].label) {
+                        log(LOG_INFO, "Activity on %7.3f MHz (%s) [noise=%.4f sig=%.4f snr=%.1fdB sqlvl=%.4f rough=%.2f]\n",
+                            dev->channels[0].freqlist[i].frequency / 1000000.0, dev->channels[0].freqlist[i].label,
+                            sq.noise_level(), sq.signal_level(), sq.signal_to_noise_ratio_db(), sq.squelch_level(), dev->channels[0].freqlist[i].scan_nfm_signal_confirm.roughness());
+                    } else {
+                        log(LOG_INFO, "Activity on %7.3f MHz [noise=%.4f sig=%.4f snr=%.1fdB sqlvl=%.4f rough=%.2f]\n",
+                            dev->channels[0].freqlist[i].frequency / 1000000.0,
+                            sq.noise_level(), sq.signal_level(), sq.signal_to_noise_ratio_db(), sq.squelch_level(), dev->channels[0].freqlist[i].scan_nfm_signal_confirm.roughness());
+                    }
+                }
                 if (i != dev->last_frequency) {
                     // squelch has just opened on a new frequency - we might need to update outputs' metadata
                     gettimeofday(&tv, NULL);
@@ -398,6 +432,7 @@ void* demodulate(void* params) {
 
         if (devices_running == 0) {
             log(LOG_ERR, "All receivers failed, exiting\n");
+            receiver_failure_exit = 1;
             do_exit = 1;
             continue;
         }
@@ -606,10 +641,86 @@ void* demodulate(void* params) {
 
                         // process audio sample for CTCSS, will be no-op if not configured
                         fparms->squelch.process_audio_sample(waveout);
+#ifdef NFM
+                        if (dev->mode == R_SCAN && channel->scan_nfm_noise_reject && fparms->modulation == MOD_NFM) {
+                            fparms->scan_nfm_signal_confirm.process_sample(waveout);
+                        }
+#endif /* NFM */
+                    }
+
+                    bool squelch_is_open = fparms->squelch.is_open();
+                    bool strong_signal_present = squelch_is_open && fparms->squelch.strong_signal_present();
+                    bool scan_activity_confirmed = squelch_is_open;
+                    bool scan_should_hold_channel = false;
+                    if (dev->mode == R_SCAN) {
+                        static const int false_opens_before_tighten = 3;
+                        static const float strong_signal_snr_margin_db = 6.0f;
+
+                        scan_activity_confirmed = false;
+#ifdef NFM
+                        bool scan_signal_candidate = squelch_is_open;
+                        if (channel->scan_nfm_noise_reject && fparms->modulation == MOD_NFM) {
+                            if (!squelch_is_open) {
+                                fparms->scan_nfm_signal_confirm.reset();
+                                fparms->scan_activity_rejected = false;
+                                fparms->min_tx_open_samples = 0;
+                            } else {
+                                scan_signal_candidate = fparms->scan_nfm_signal_confirm.confirmed();
+                                if (!scan_signal_candidate && fparms->squelch.using_squelch_snr_threshold() &&
+                                    fparms->squelch.signal_to_noise_ratio_db() >=
+                                        fparms->squelch.squelch_snr_threshold() + strong_signal_snr_margin_db) {
+                                    scan_signal_candidate = true;
+                                }
+                                if (fparms->scan_nfm_signal_confirm.rejected()) {
+                                    if (!fparms->scan_activity_rejected) {
+                                        fparms->scan_false_open_count++;
+                                        if (channel->scan_adaptive_squelch && fparms->scan_false_open_count >= false_opens_before_tighten) {
+                                            if (fparms->squelch.adjust_squelch_snr_threshold(channel->scan_adaptive_step_db, channel->scan_adaptive_min_snr, channel->scan_adaptive_max_snr)) {
+                                                fparms->scan_false_open_count = 0;
+                                            }
+                                        }
+                                    }
+                                    fparms->scan_activity_rejected = true;
+                                }
+                            }
+                        }
+#else
+                        bool scan_signal_candidate = squelch_is_open;
+#endif /* NFM */
+                        if (scan_signal_candidate) {
+                            fparms->scan_open_sample_count++;
+                            if (!fparms->scan_activity_confirmed && fparms->scan_open_sample_count >= (size_t)channel->scan_min_signal_samples) {
+                                fparms->scan_activity_confirmed = true;
+                                fparms->scan_activity_rejected = false;
+                                fparms->scan_false_open_count = 0;
+                            }
+                            scan_activity_confirmed = fparms->scan_activity_confirmed;
+                        } else {
+                            if (fparms->scan_open_sample_count > 0) {
+                                if (!fparms->scan_activity_confirmed && !fparms->scan_activity_rejected && channel->scan_false_open_samples > 0 &&
+                                    fparms->scan_open_sample_count <= (size_t)channel->scan_false_open_samples) {
+                                    fparms->scan_false_open_count++;
+                                    if (channel->scan_adaptive_squelch && fparms->scan_false_open_count >= false_opens_before_tighten) {
+                                        if (fparms->squelch.adjust_squelch_snr_threshold(channel->scan_adaptive_step_db, channel->scan_adaptive_min_snr, channel->scan_adaptive_max_snr)) {
+                                            fparms->scan_false_open_count = 0;
+                                        }
+                                    }
+                                } else if (fparms->scan_activity_confirmed) {
+                                    fparms->scan_false_open_count = 0;
+                                }
+                            }
+                            fparms->scan_open_sample_count = 0;
+                            scan_should_hold_channel = fparms->scan_activity_confirmed && !fparms->scan_activity_rejected &&
+                                                       (strong_signal_present || channel->scan_squelch_hold_left > 0);
+                            if (!scan_should_hold_channel) {
+                                fparms->scan_activity_confirmed = false;
+                                fparms->min_tx_open_samples = 0;
+                            }
+                        }
                     }
 
                     // If squelch is still open then save samples to output
-                    if (fparms->squelch.is_open()) {
+                    if (scan_activity_confirmed) {
                         // apply the notch filter, will be a no-op if not configured
                         fparms->notch_filter.apply(waveout);
 
@@ -623,6 +734,15 @@ void* demodulate(void* params) {
                             waveout = 1.0;
                         } else if (waveout < -1.0) {
                             waveout = -1.0;
+                        }
+
+                        // Minimum-transmission-duration audio gate.
+                        // Silence first min_tx_required_samples; pass through after.
+                        if (fparms->min_tx_required_samples > 0) {
+                            if (fparms->min_tx_open_samples < fparms->min_tx_required_samples) {
+                                fparms->min_tx_open_samples++;
+                                waveout = 0.0f;
+                            }
                         }
 
                         channel->axcindicate = SIGNAL;
@@ -639,9 +759,11 @@ void* demodulate(void* params) {
                             channel->iq_out[2 * (j - AGC_EXTRA)] = 0;
                             channel->iq_out[2 * (j - AGC_EXTRA) + 1] = 0;
                         }
-                        if (dev->mode == R_SCAN && channel->scan_squelch_hold_left > 0) {
+                        if (dev->mode == R_SCAN && scan_should_hold_channel) {
                             channel->axcindicate = SIGNAL;
-                            channel->scan_squelch_hold_left--;
+                            if (!strong_signal_present && channel->scan_squelch_hold_left > 0) {
+                                channel->scan_squelch_hold_left--;
+                            }
                         }
                     }
                 }
@@ -1001,6 +1123,9 @@ int main(int argc, char* argv[]) {
             } else {
                 cerr << "Failed to initialize input device " << i << " - aborting\n";
             }
+            if (errno == ENODEV) {
+                return EXIT_TEMPFAIL;
+            }
             error();
         }
         if (input_start(dev->input) != 0) {
@@ -1025,7 +1150,7 @@ int main(int argc, char* argv[]) {
     }
     if ((devices_running = count_devices_running()) != device_count) {
         log(LOG_ERR, "%d device(s) failed to initialize - aborting\n", device_count - devices_running);
-        error();
+        return EXIT_TEMPFAIL;
     }
     if (tui) {
         printf("\e[1;1H\e[2J");
@@ -1160,5 +1285,8 @@ int main(int argc, char* argv[]) {
 #ifdef WITH_PROFILING
     ProfilerStop();
 #endif /* WITH_PROFILING */
+    if (receiver_failure_exit) {
+        return EXIT_TEMPFAIL;
+    }
     return 0;
 }

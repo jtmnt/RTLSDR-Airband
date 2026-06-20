@@ -72,6 +72,10 @@ class Squelch {
 
     void set_squelch_level_threshold(const float& level);
     void set_squelch_snr_threshold(const float& db);
+    void set_low_signal_abort(int samples);
+    void set_close_delay(int samples);
+    void reset_noise_floor(void);
+    bool adjust_squelch_snr_threshold(const float& delta_db, const float& min_db, const float& max_db);
     void set_ctcss_freq(const float& ctcss_freq, const float& sample_rate);
 
     void process_raw_sample(const float& sample);
@@ -89,6 +93,10 @@ class Squelch {
     const float& noise_level(void) const;
     const float& signal_level(void) const;
     const float& squelch_level(void);
+    float signal_to_noise_ratio_db(void) const;
+    const float& squelch_snr_threshold(void) const;
+    bool using_squelch_snr_threshold(void) const;
+    bool strong_signal_present(void) const;
 
     const size_t& open_count(void) const;
     const size_t& flappy_count(void) const;
@@ -117,6 +125,7 @@ class Squelch {
     float noise_floor_;          // noise level
     bool using_manual_level_;    // if using a manually set signal level threshold
     float manual_signal_level_;  // manually configured squelch level, < 0 for disabled
+    float snr_threshold_db_;     // current signal-to-noise threshold in dB
     float normal_signal_ratio_;  // signal-to-noise ratio for normal squelch - ratio, not in dB
     float flappy_signal_ratio_;  // signal-to-noise ratio for flappy squelch - ratio, not in dB
 
@@ -141,6 +150,7 @@ class Squelch {
     size_t sample_count_;   // number of samples processed (for logging)
     size_t flappy_count_;   // number of times squelch was detected as flapping OPEN/CLOSED
     int low_signal_count_;  // number of repeated samples below squelch
+    size_t stuck_open_count_;  // consecutive samples squelch has been OPEN (for noise-floor recovery)
 
     // Flap detection parameters
     size_t recent_sample_size_;    // number of samples defined as "recent"
@@ -162,6 +172,7 @@ class Squelch {
     bool has_pre_filter_signal(void);
     bool has_post_filter_signal(void);
     bool has_signal(void);
+    bool has_strong_signal(void) const;
     void calculate_noise_floor(void);
     void calculate_moving_avg_cap(void);
     void update_moving_avg(MovingAverage& avg, const float& sample);

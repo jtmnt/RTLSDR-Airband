@@ -57,6 +57,7 @@ void shout_setup(icecast_data* icecast, mix_modes mixmode) {
     shout_t* shouttemp = shout_new();
     if (shouttemp == NULL) {
         printf("cannot allocate\n");
+        return;
     }
     if (shout_set_host(shouttemp, icecast->hostname) != SHOUTERR_SUCCESS) {
         shout_free(shouttemp);
@@ -117,6 +118,7 @@ void shout_setup(icecast_data* icecast, mix_modes mixmode) {
 
     if (shout_set_nonblocking(shouttemp, 1) != SHOUTERR_SUCCESS) {
         log(LOG_ERR, "Error setting non-blocking mode: %s\n", shout_get_error(shouttemp));
+        shout_free(shouttemp);
         return;
     }
     ret = shout_open(shouttemp);

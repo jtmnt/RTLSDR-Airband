@@ -47,6 +47,7 @@
 #include "filters.h"
 #include "input-common.h"  // input_t
 #include "logging.h"
+#include "nfm_signal_confirm.h"
 #include "squelch.h"
 
 #define ALIGNED32 __attribute__((aligned(32)))
@@ -236,8 +237,20 @@ struct freq_t {
     float ampfactor;   // multiplier to increase / decrease volume
     Squelch squelch;
     size_t active_counter;         // count of loops where channel has signal
+    size_t scan_open_sample_count;  // continuous open samples, used in scan mode
+    bool scan_activity_confirmed;   // scan activity met minimum open duration
+    bool scan_activity_rejected;    // scan activity failed modulation-specific confirmation
+    int scan_false_open_count;      // short opens seen since last adaptive tightening
+#ifdef NFM
+    NfmSignalConfirm scan_nfm_signal_confirm;
+#endif /* NFM */
     NotchFilter notch_filter;      // notch filter - good to remove CTCSS tones
     LowpassFilter lowpass_filter;  // lowpass filter, applied to I/Q after derotation, set at bandwidth/2 to remove out of band noise
+    // Minimum-transmission-duration audio gate (per-freq).
+    // 0 = disabled. When > 0, audio is replaced by silence for the first
+    // min_tx_required_samples after scan_activity_confirmed becomes true.
+    int min_tx_required_samples;
+    int min_tx_open_samples;
     enum modulations modulation;
 };
 struct channel_t {
@@ -266,6 +279,17 @@ struct channel_t {
     output_t* outputs;
     int scan_squelch_hold_samples;
     int scan_squelch_hold_left;
+    int scan_min_signal_samples;
+    int scan_false_open_samples;
+    bool scan_adaptive_squelch;
+    float scan_adaptive_step_db;
+    float scan_adaptive_min_snr;
+    float scan_adaptive_max_snr;
+#ifdef NFM
+    bool scan_nfm_noise_reject;
+    int scan_nfm_confirm_samples;
+    float scan_nfm_max_roughness;
+#endif /* NFM */
     int highpass;  // highpass filter cutoff
     int lowpass;   // lowpass filter cutoff
 };

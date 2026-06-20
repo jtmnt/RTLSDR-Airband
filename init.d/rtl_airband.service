@@ -3,14 +3,17 @@ Description=SDR AM/NFM demodulator
 Documentation=https://github.com/rtl-airband/RTLSDR-Airband/wiki
 Wants=network.target  # NOTE: `network-online.target` may be better for some use cases
 After=network.target  # NOTE: `network-online.target` may be better for some use cases
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/rtl_airband -Fe
-# The program may exit only due to startup failure (eg. misconfiguration)
-# or due to failure of all SDR devices (eg. disconnection). In either case,
-# there is no point to restart it, because it would fail once again.
-Restart=no
+# Restart on recoverable SDR failures, including temporary loss of all receivers
+# and startup attempts while an RTL-SDR receiver is still absent. Configuration
+# errors exit with status 1 and are intentionally not restarted.
+Restart=on-failure
+RestartPreventExitStatus=1
+RestartSec=5s
 
 [Install]
 WantedBy=multi-user.target

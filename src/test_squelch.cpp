@@ -53,6 +53,55 @@ TEST_F(SquelchTest, default_object) {
     EXPECT_EQ(squelch.open_count(), 0);
 }
 
+TEST_F(SquelchTest, adaptive_snr_threshold) {
+    Squelch squelch;
+    squelch.set_squelch_snr_threshold(9.0f);
+
+    EXPECT_TRUE(squelch.using_squelch_snr_threshold());
+    EXPECT_TRUE(squelch.adjust_squelch_snr_threshold(-0.5f, 6.0f, 14.0f));
+    EXPECT_FLOAT_EQ(squelch.squelch_snr_threshold(), 8.5f);
+    EXPECT_TRUE(squelch.adjust_squelch_snr_threshold(1.0f, 6.0f, 14.0f));
+    EXPECT_FLOAT_EQ(squelch.squelch_snr_threshold(), 9.5f);
+}
+
+TEST_F(SquelchTest, adaptive_snr_threshold_ignores_manual_level) {
+    Squelch squelch;
+    squelch.set_squelch_level_threshold(0.5f);
+
+    EXPECT_FALSE(squelch.using_squelch_snr_threshold());
+    EXPECT_FALSE(squelch.adjust_squelch_snr_threshold(1.0f, 6.0f, 14.0f));
+}
+
+TEST_F(SquelchTest, signal_to_noise_ratio_db_tracks_current_levels) {
+    Squelch squelch;
+    squelch.set_squelch_snr_threshold(6.0f);
+
+    for (int i = 0; i < 5000; i++) {
+        squelch.process_raw_sample(1.0f);
+    }
+
+    EXPECT_GT(squelch.signal_to_noise_ratio_db(), squelch.squelch_snr_threshold());
+}
+
+TEST_F(SquelchTest, strong_open_signal_does_not_raise_noise_floor) {
+    Squelch squelch;
+    squelch.set_squelch_snr_threshold(6.0f);
+    send_samples_for_noise_floor(squelch);
+
+    for (int i = 0; i < 500 && !squelch.is_open(); ++i) {
+        squelch.process_raw_sample(1.0f);
+    }
+    ASSERT_TRUE(squelch.is_open());
+
+    float opened_noise_floor = squelch.noise_level();
+    for (int i = 0; i < 5000; ++i) {
+        squelch.process_raw_sample(1.0f);
+        ASSERT_TRUE(squelch.is_open());
+    }
+
+    EXPECT_LT(squelch.noise_level(), opened_noise_floor * 1.1f);
+}
+
 TEST_F(SquelchTest, noise_floor) {
     Squelch squelch;
 

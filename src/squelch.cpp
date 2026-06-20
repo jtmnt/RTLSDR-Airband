@@ -58,6 +58,7 @@ Squelch::Squelch(void) {
     sample_count_ = -1;
     flappy_count_ = 0;
     low_signal_count_ = 0;
+    stuck_open_count_ = 0;
 
     recent_sample_size_ = 1000;
     flap_opens_threshold_ = 3;
@@ -97,6 +98,7 @@ void Squelch::set_squelch_level_threshold(const float& level) {
 
 void Squelch::set_squelch_snr_threshold(const float& db) {
     using_manual_level_ = false;
+    snr_threshold_db_ = db;
     normal_signal_ratio_ = pow(10.0, db / 20.0);
     flappy_signal_ratio_ = normal_signal_ratio_ * 0.9f;
 
@@ -105,6 +107,70 @@ void Squelch::set_squelch_snr_threshold(const float& db) {
 
     debug_print("SNR threshold updated, using_manual_level_: %s, normal_signal_ratio_: %f, flappy_signal_ratio_: %f, moving_avg_cap_: %f\n", using_manual_level_ ? "true" : "false",
                 normal_signal_ratio_, flappy_signal_ratio_, moving_avg_cap_);
+}
+
+bool Squelch::adjust_squelch_snr_threshold(const float& delta_db, const float& min_db, const float& max_db) {
+    if (using_manual_level_) {
+        return false;
+    }
+
+    float updated_db = snr_threshold_db_ + delta_db;
+    if (delta_db < 0) {
+        updated_db = max(updated_db, min_db);
+        if (snr_threshold_db_ < min_db) {
+            updated_db = snr_threshold_db_;
+        }
+    } else {
+        updated_db = min(updated_db, max_db);
+        if (snr_threshold_db_ > max_db) {
+            updated_db = snr_threshold_db_;
+        }
+    }
+    if (updated_db == snr_threshold_db_) {
+        return false;
+    }
+
+    set_squelch_snr_threshold(updated_db);
+    return true;
+}
+
+void Squelch::set_low_signal_abort(int samples) {
+    if (samples < 1) {
+        samples = 1;
+    }
+    low_signal_abort_ = samples;
+    debug_print("Squelch low_signal_abort set to %d samples\n", low_signal_abort_);
+}
+
+void Squelch::set_close_delay(int samples) {
+    if (samples < 1) {
+        samples = 1;
+    }
+    close_delay_ = samples;
+    debug_print("Squelch close_delay set to %d samples\n", close_delay_);
+}
+
+void Squelch::reset_noise_floor(void) {
+    // Re-seed the noise floor on scan hop so a drifted-too-low estimate from a
+    // previous visit can't carry over and make this channel read noise as signal.
+    //
+    // Key correctness point (a previous attempt got this wrong): set noise_floor_
+    // and the pre/post filter moving averages to the SAME seed. Because
+    // squelch_level = normal_signal_ratio * noise_floor and normal_signal_ratio > 1,
+    // pre_filter == noise_floor guarantees pre_filter < squelch_level right after
+    // reset, so the squelch starts CLOSED (and SNR reads 0 dB), not falsely open.
+    //
+    // Seed at a representative active-receiver floor (~0.1) rather than near zero,
+    // so the first samples don't momentarily look like a huge SNR while the
+    // averages settle.
+    const float seed = 0.1f;
+    noise_floor_ = seed;
+    pre_filter_ = {seed, seed};
+    post_filter_ = {seed, seed};
+    low_signal_count_ = 0;
+    stuck_open_count_ = 0;
+    squelch_level_ = 0.0f;  // force recalculation against the new floor
+    debug_print("Squelch noise floor reset to %f\n", noise_floor_);
 }
 
 void Squelch::set_ctcss_freq(const float& ctcss_freq, const float& sample_rate) {
@@ -176,6 +242,25 @@ const float& Squelch::squelch_level(void) {
     return squelch_level_;
 }
 
+float Squelch::signal_to_noise_ratio_db(void) const {
+    if (noise_floor_ <= 0.0f || pre_filter_.full_ <= 0.0f) {
+        return 0.0f;
+    }
+    return 20.0f * log10(pre_filter_.full_ / noise_floor_);
+}
+
+const float& Squelch::squelch_snr_threshold(void) const {
+    return snr_threshold_db_;
+}
+
+bool Squelch::using_squelch_snr_threshold(void) const {
+    return !using_manual_level_;
+}
+
+bool Squelch::strong_signal_present(void) const {
+    return has_strong_signal();
+}
+
 const size_t& Squelch::open_count(void) const {
     return open_count_;
 }
@@ -220,7 +305,7 @@ void Squelch::process_raw_sample(const float& sample) {
     buffer_[buffer_head_] = pre_filter_.capped_ * pre_vs_post_factor_;
 
     // Check signal against thresholds
-    if (current_state_ == OPEN && !has_signal()) {
+    if (current_state_ == OPEN && !has_signal() && !has_strong_signal()) {
         debug_print("Closing at %zu: no signal after timeout (%f, %f, %f)\n", sample_count_, pre_filter_.capped_, post_filter_.capped_, squelch_level());
         set_state(CLOSING);
     }
@@ -233,7 +318,7 @@ void Squelch::process_raw_sample(const float& sample) {
     // Override squelch and close if there are repeated samples under the squelch level
     // NOTE: this can cause squelch to close, but it may immediately be re-opened if the signal level still hasn't fallen after the delays
     if (current_state_ != CLOSED && current_state_ != LOW_SIGNAL_ABORT) {
-        if (sample >= squelch_level()) {
+        if (sample >= squelch_level() || has_strong_signal()) {
             low_signal_count_ = 0;
         } else {
             low_signal_count_++;
@@ -474,11 +559,44 @@ bool Squelch::has_signal(void) {
     return has_pre_filter_signal();
 }
 
+bool Squelch::has_strong_signal(void) const {
+    static const float strong_signal_margin_db = 6.0f;
+
+    return !using_manual_level_ && signal_to_noise_ratio_db() >= snr_threshold_db_ + strong_signal_margin_db;
+}
+
 void Squelch::calculate_noise_floor(void) {
     static const float decay_factor = 0.97f;
     static const float new_factor = 1.0 - decay_factor;
+    // If the squelch stays OPEN this long (in samples) the channel is almost
+    // certainly stuck on noise that the (downward-only) noise floor has let
+    // read as signal. WAVE_RATE is 16000, so 16000*30 = ~30 s. calculate_noise_floor
+    // runs every 16 samples, so the effective check granularity is 16 samples.
+    static const size_t stuck_open_samples = 16000 * 5;  // ~5 s continuous OPEN
 
-    noise_floor_ = noise_floor_ * decay_factor + std::min(pre_filter_.capped_, noise_floor_) * new_factor + 1e-6f;
+    // Track how long we've been continuously OPEN.
+    if (current_state_ == OPEN) {
+        stuck_open_count_ += 16;  // called once per 16 processed samples
+    } else {
+        stuck_open_count_ = 0;
+    }
+
+    // noise-floor recovery: if we've been OPEN far longer than any real
+    // transmission, stop freezing the floor and let it track UPWARD toward the
+    // current level. This lets a stuck-on-noise channel self-heal: the floor
+    // rises, SNR falls below threshold, squelch closes, scanner resumes.
+    bool force_recover = (stuck_open_count_ >= stuck_open_samples);
+
+    if (current_state_ == OPEN && has_strong_signal() && !force_recover) {
+        return;
+    }
+
+    if (force_recover) {
+        // Pull the floor upward toward the current capped level (no min()).
+        noise_floor_ = noise_floor_ * decay_factor + pre_filter_.capped_ * new_factor + 1e-6f;
+    } else {
+        noise_floor_ = noise_floor_ * decay_factor + std::min(pre_filter_.capped_, noise_floor_) * new_factor + 1e-6f;
+    }
 
     debug_print("%zu: noise floor is now %f\n", sample_count_, noise_floor_);
 

@@ -20,6 +20,7 @@
 
 #include "input-rtlsdr.h"  // rtlsdr_dev_data_t
 #include <assert.h>
+#include <errno.h>
 #include <limits.h>  // SCHAR_MAX
 #include <rtl-sdr.h>
 #include <stdint.h>  // uint32_t
@@ -91,7 +92,8 @@ int rtlsdr_init(input_t* const input) {
         dev_data->index = rtlsdr_find_device_by_serial(dev_data->serial);
         if (dev_data->index < 0) {
             cerr << "RTLSDR device with serial number " << dev_data->serial << " not found\n";
-            error();
+            errno = ENODEV;
+            return -1;
         }
     }
 
@@ -99,7 +101,8 @@ int rtlsdr_init(input_t* const input) {
     rtlsdr_open(&dev_data->dev, dev_data->index);
     if (NULL == dev_data->dev) {
         log(LOG_ERR, "Failed to open rtlsdr device #%d.\n", dev_data->index);
-        error();
+        errno = ENODEV;
+        return -1;
     }
 
     rtlsdr_dev_t* rtl = dev_data->dev;

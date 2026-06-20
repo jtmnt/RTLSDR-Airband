@@ -207,7 +207,7 @@ static int pulse_write_single_stream(pa_stream* stream, pulse_data* pdata, const
     int lret;
 
     PA_LOOP_LOCK(mainloop);
-    if (!stream || pa_stream_get_state(stream) != PA_STREAM_READY)
+    if (!pdata->context || pa_context_get_state(pdata->context) != PA_CONTEXT_READY || !stream || pa_stream_get_state(stream) != PA_STREAM_READY)
         goto end;
 
     if (is_master) { /* latency info is only meaningful for master stream) */
@@ -233,17 +233,11 @@ end:
 }
 
 void pulse_write_stream(pulse_data* pdata, mix_modes mode, const float* data_left, const float* data_right, size_t len) {
-    PA_LOOP_LOCK(mainloop);
-    if (!pdata->context || pa_context_get_state(pdata->context) != PA_CONTEXT_READY)
-        goto end;
     if (pulse_write_single_stream(pdata->left, pdata, data_left, len, true) < 0)
         goto fail;
     if (mode == MM_STEREO && pulse_write_single_stream(pdata->right, pdata, data_right, len, false) < 0)
         goto fail;
-    goto end;
+    return;
 fail:
     pulse_shutdown(pdata);
-end:
-    PA_LOOP_UNLOCK(mainloop);
-    return;
 }
